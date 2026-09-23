@@ -7,7 +7,7 @@
 ;; Website: https://activitywatch.net
 ;; Homepage: https://github.com/pauldub/activity-watch-mode
 ;; Keywords: calendar, comm
-;; Package-Requires: ((emacs "25") (request "0") (json "0") (cl-lib "0"))
+;; Package-Requires: ((emacs "27.1") (request "0") (json "0") (cl-lib "0"))
 ;; Version: 1.6.0
 
 ;; This program is free software; you can redistribute it and/or modify
@@ -53,12 +53,15 @@
 (defvar activity-watch-init-finished nil)
 (defvar activity-watch-bucket-created nil)
 (defvar activity-watch-last-file-path nil)
+(defvar activity-watch-last-context nil)
 (defvar activity-watch-pulse-time 30)
 (defvar activity-watch-max-heartbeat-per-sec 1)
 (defvar activity-watch-last-heartbeat-time nil)
 
 (defvar-local activity-watch-project-name nil
   "Cached value of the project this file belongs to")
+(defvar-local activity-watch-project-directory nil
+  "Directory for which `activity-watch-project-name' was cached.")
 
 (defgroup activity-watch nil
   "Customizations for Activity-Watch"
@@ -73,6 +76,14 @@
 (defcustom activity-watch-project-name-default "unknown"
   "Default name for a non-identifiable project."
   :type 'string
+  :group 'activity-watch)
+
+(defcustom activity-watch-data-functions nil
+  "Functions supplying additional heartbeat data for the selected buffer.
+Each function takes no arguments and returns an alist of JSON fields, or nil.
+Functions run in the buffer being sampled.  Use additional field names rather
+than replacing the built-in language, project, file, branch, buffer or cwd keys."
+  :type 'hook
   :group 'activity-watch)
 
 (defcustom activity-watch-org-clock-active nil
@@ -202,20 +213,25 @@ use it to find the project's name." docstring)
     (file-name-nondirectory (directory-file-name (expand-file-name default-directory)))))
 
 (defun activity-watch--get-project (&optional refresh)
-  "Return the name of the project. If REFRESH is non-nil, disable cache.
-How the name is discoved depends on which resolvers are \
-specified in `activity-watch-project-name-resolvers'."
-       (setq-local activity-watch-project-name
-                   (or (and (not refresh)
-                            activity-watch-project-name)
-                       (cl-dolist (res activity-watch-project-name-resolvers)
-                         (if-let ((fun (intern (concat "activity-watch-project-name-"
-                                                       (symbol-name res))))
-                                  ((fboundp fun))
-                                  (proj (funcall fun))
-                                  ((not (activity-watch--s-blank proj))))
-                             (cl-return proj)))
-                       activity-watch-project-name-default)))
+  "Return the project name, refreshing the cache when REFRESH is non-nil.
+A changed `default-directory' also invalidates the cache.  Only local existing
+directories are passed to `activity-watch-project-name-resolvers'."
+  (let ((directory (expand-file-name default-directory)))
+    (unless (and (not refresh) activity-watch-project-name
+                 (equal directory activity-watch-project-directory))
+      (setq-local activity-watch-project-directory directory)
+      (setq-local activity-watch-project-name
+                  (or (and (not (file-remote-p directory))
+                           (file-directory-p directory)
+                           (cl-dolist (res activity-watch-project-name-resolvers)
+                             (let ((fun (intern (concat "activity-watch-project-name-"
+                                                        (symbol-name res)))))
+                               (when (fboundp fun)
+                                 (let ((project (funcall fun)))
+                                   (unless (activity-watch--s-blank project)
+                                     (cl-return project)))))))
+                      activity-watch-project-name-default)))
+    activity-watch-project-name))
 
 (defun activity-watch--s-blank (string)
   "Return non-nil if the STRING is empty or nil.  Expects string."
@@ -246,18 +262,23 @@ specified in `activity-watch-project-name-resolvers'."
                          (setq activity-watch-bucket-created t))))))
 
 (defun activity-watch--create-heartbeat (time)
-  "Create heartbeart to sent to the activity watch server.
-Argument TIME time at which the heartbeat was computed."
+  "Create a heartbeat for the current buffer at TIME."
   (let ((project-name (activity-watch--get-project))
         (file-name (buffer-file-name (current-buffer)))
-        (git-branch (when (fboundp 'magit-get-current-branch) (magit-get-current-branch))))
+        (git-branch (when (and (not (file-remote-p default-directory))
+                               (file-directory-p default-directory)
+                               (fboundp 'magit-get-current-branch))
+                      (magit-get-current-branch))))
    (activity-watch--inject-org-property
     `((timestamp . ,(ert--format-time-iso8601 time))
       (duration . 0)
       (data . ((language . ,(if (activity-watch--s-blank (symbol-name major-mode)) "unknown" major-mode))
                (project . ,project-name)
                (file . ,(if (activity-watch--s-blank file-name) "unknown" file-name))
-               (branch . ,(or git-branch "unknown"))))))))
+               (branch . ,(or git-branch "unknown"))
+               (buffer . ,(buffer-name))
+               (cwd . ,(expand-file-name default-directory))
+               ,@(apply #'append (mapcar #'funcall activity-watch-data-functions))))))))
 
 (cl-defun activity-watch--send-heartbeat (heartbeat &key (on-error nil) (on-success nil))
   "Send HEARTBEAT to activity watch server, calling ON-ERROR on error and ON-SUCCESS on success."
@@ -275,14 +296,17 @@ Argument TIME time at which the heartbeat was computed."
   (activity-watch--create-bucket)
   (let ((now (float-time))
         (current-file-path (buffer-file-name (current-buffer)))
+        (context (list (current-buffer) (buffer-name) buffer-file-name
+                       default-directory major-mode))
         (time-delta (+ (or activity-watch-last-heartbeat-time 0) activity-watch-max-heartbeat-per-sec))
         (coding-system-for-read
          (unless (eq coding-system-for-read 'auto-save-coding)
            coding-system-for-read)))
-    (if (or (not (string= (or activity-watch-last-file-path "") current-file-path))
+    (if (or (not (equal activity-watch-last-context context))
             (< time-delta now))
         (progn
           (setq activity-watch-last-file-path current-file-path)
+          (setq activity-watch-last-context context)
           (setq activity-watch-last-heartbeat-time now)
           (activity-watch--send-heartbeat (activity-watch--create-heartbeat (current-time))
                                           :on-error (cl-function (lambda (&key data &allow-other-keys)
@@ -290,11 +314,19 @@ Argument TIME time at which the heartbeat was computed."
           )))))
 
 (defun activity-watch--save ()
-  "Send save notice to Activity-Watch."
+  "Sample the selected buffer of the focused frame for ActivityWatch.
+Timer callbacks and background buffer changes must not select the activity.
+Do not submit heartbeats for unfocused frames, minibuffers, disabled buffers
+or auto-save files.  A buffer need not visit a file."
   (save-match-data
-    (when (and (buffer-file-name (current-buffer))
-               (not (auto-save-file-name-p (buffer-file-name (current-buffer)))))
-      (activity-watch--call))))
+    (let ((window (selected-window)))
+      (when (and (eq (frame-focus-state (window-frame window)) t)
+                 (not (window-minibuffer-p window)))
+        (with-current-buffer (window-buffer window)
+          (when (and activity-watch-mode
+                     (not (and buffer-file-name
+                               (auto-save-file-name-p buffer-file-name))))
+            (activity-watch--call)))))))
 
 (defun activity-watch--start-timer ()
   "Start timers for heartbeat submission and idling."
@@ -332,14 +364,22 @@ Argument TIME time at which the heartbeat was computed."
 
 (defun activity-watch-turn-on (defer)
   "Turn on Activity-Watch.
-Argument DEFER Wether initialization should be deferred."
+When DEFER is non-nil, defer initialization in the current buffer."
   (if defer
-      (run-at-time "1 sec" nil #'activity-watch-turn-on nil)
+      (run-at-time "1 sec" nil #'activity-watch--turn-on-buffer (current-buffer))
     (progn
       (activity-watch--init)
       (if activity-watch-init-finished
           (progn (activity-watch--bind-hooks) (activity-watch--start-timer))
-        (run-at-time "1 sec" nil #'activity-watch-turn-on nil)))))
+        (run-at-time "1 sec" nil #'activity-watch--turn-on-buffer
+                     (current-buffer))))))
+
+(defun activity-watch--turn-on-buffer (buffer)
+  "Finish deferred initialization in live, enabled BUFFER."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when activity-watch-mode
+        (activity-watch-turn-on nil)))))
 
 (defun activity-watch-turn-off ()
   "Turn off Activity-Watch."
