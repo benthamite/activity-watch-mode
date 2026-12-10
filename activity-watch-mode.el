@@ -49,6 +49,8 @@
 (defvar activity-watch-noprompt nil)
 (defvar activity-watch-timer nil)
 (defvar activity-watch-idle-timer nil)
+(defvar activity-watch-deferred-save-timer nil
+  "Pending timer for a sample requested from inside a buffer change.")
 (defvar activity-watch-init-started nil)
 (defvar activity-watch-init-finished nil)
 (defvar activity-watch-bucket-created nil)
@@ -328,6 +330,21 @@ or auto-save files.  A buffer need not visit a file."
                                (auto-save-file-name-p buffer-file-name))))
             (activity-watch--call)))))))
 
+(defun activity-watch--save-deferred ()
+  "Sample activity once the current buffer change has finished.
+`first-change-hook' runs inside the primitive that modifies the buffer,
+which may be `call-process' inserting its output.  Sampling there runs
+Git through `magit-get-current-branch', and Emacs signals \"call-process
+invoked recursively\".  Defer the sample to a timer instead."
+  (unless activity-watch-deferred-save-timer
+    (setq activity-watch-deferred-save-timer
+          (run-at-time 0 nil #'activity-watch--run-deferred-save))))
+
+(defun activity-watch--run-deferred-save ()
+  "Run the sample scheduled by `activity-watch--save-deferred'."
+  (setq activity-watch-deferred-save-timer nil)
+  (activity-watch--save))
+
 (defun activity-watch--start-timer ()
   "Start timers for heartbeat submission and idling."
   (unless activity-watch-timer
@@ -353,14 +370,14 @@ or auto-save files.  A buffer need not visit a file."
   (add-hook 'pre-command-hook #'activity-watch--start-timer nil t)
   (add-hook 'after-save-hook #'activity-watch--save nil t)
   (add-hook 'auto-save-hook #'activity-watch--save nil t)
-  (add-hook 'first-change-hook #'activity-watch--save nil t))
+  (add-hook 'first-change-hook #'activity-watch--save-deferred nil t))
 
 (defun activity-watch--unbind-hooks ()
   "Stop watching for activity in buffers."
   (remove-hook 'pre-command-hook #'activity-watch--start-timer t)
   (remove-hook 'after-save-hook #'activity-watch--save t)
   (remove-hook 'auto-save-hook #'activity-watch--save t)
-  (remove-hook 'first-change-hook #'activity-watch--save t))
+  (remove-hook 'first-change-hook #'activity-watch--save-deferred t))
 
 (defun activity-watch-turn-on (defer)
   "Turn on Activity-Watch.

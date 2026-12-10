@@ -134,5 +134,30 @@
           (should-not initialized))
       (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
+(ert-deftest activity-watch-first-change-inside-call-process ()
+  "A first change made by `call-process' must not sample synchronously.
+The sample runs Git, and Emacs refuses nested `call-process' calls."
+  (let ((buffer (generate-new-buffer " *aw-call-process*"))
+        sampled)
+    (unwind-protect
+        (save-window-excursion
+          (set-window-buffer (selected-window) buffer)
+          (with-current-buffer buffer
+            (setq-local activity-watch-mode t)
+            (activity-watch--bind-hooks))
+          (cl-letf (((symbol-function 'frame-focus-state) (lambda (&optional _) t))
+                    ((symbol-function 'activity-watch--call)
+                     (lambda ()
+                       (call-process "true")
+                       (setq sampled (current-buffer)))))
+            (with-current-buffer buffer
+              (call-process "echo" nil t nil "output"))
+            (should-not sampled)
+            (while (and activity-watch-deferred-save-timer
+                        (accept-process-output nil 0.01)))
+            (should (eq sampled buffer))))
+      (activity-watch-turn-off)
+      (kill-buffer buffer))))
+
 (provide 'activity-watch-mode-test)
 ;;; activity-watch-mode-test.el ends here
