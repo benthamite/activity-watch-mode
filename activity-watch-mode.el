@@ -49,6 +49,10 @@
 (defvar activity-watch-noprompt nil)
 (defvar activity-watch-timer nil)
 (defvar activity-watch-idle-timer nil)
+(defvar activity-watch--pending-buffers nil
+  "Buffers whose deferred initialization has not run yet.")
+(defvar activity-watch--pending-timer nil
+  "Timer that will finish deferred initialization, or nil when none is set.")
 (defvar activity-watch-deferred-save-timer nil
   "Pending timer for a sample requested from inside a buffer change.")
 (defvar activity-watch-init-started nil)
@@ -383,13 +387,34 @@ invoked recursively\".  Defer the sample to a timer instead."
   "Turn on Activity-Watch.
 When DEFER is non-nil, defer initialization in the current buffer."
   (if defer
-      (run-at-time "1 sec" nil #'activity-watch--turn-on-buffer (current-buffer))
+      (activity-watch--defer-buffer (current-buffer))
     (progn
       (activity-watch--init)
       (if activity-watch-init-finished
           (progn (activity-watch--bind-hooks) (activity-watch--start-timer))
-        (run-at-time "1 sec" nil #'activity-watch--turn-on-buffer
-                     (current-buffer))))))
+        (activity-watch--defer-buffer (current-buffer))))))
+
+(defun activity-watch--defer-buffer (buffer)
+  "Finish initialization in BUFFER about a second from now.
+One timer serves every buffer waiting when it fires.  Code that makes many
+buffers in one go, such as a job that visits thousands of files, would
+otherwise leave a pending timer for each of them, and every further
+`run-at-time' walks the whole timer list."
+  (push buffer activity-watch--pending-buffers)
+  (unless activity-watch--pending-timer
+    (setq activity-watch--pending-timer
+          (run-at-time "1 sec" nil #'activity-watch--turn-on-pending))))
+
+(defun activity-watch--turn-on-pending ()
+  "Finish deferred initialization in the buffers waiting for it.
+If a buffer signals an error, the buffers not reached yet wait again."
+  (let ((buffers activity-watch--pending-buffers))
+    (setq activity-watch--pending-buffers nil
+          activity-watch--pending-timer nil)
+    (unwind-protect
+        (while buffers
+          (activity-watch--turn-on-buffer (pop buffers)))
+      (mapc #'activity-watch--defer-buffer (reverse buffers)))))
 
 (defun activity-watch--turn-on-buffer (buffer)
   "Finish deferred initialization in live, enabled BUFFER."

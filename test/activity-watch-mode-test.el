@@ -134,6 +134,68 @@
           (should-not initialized))
       (when (buffer-live-p buffer) (kill-buffer buffer)))))
 
+(ert-deftest activity-watch-deferred-enable-shares-one-timer ()
+  "Buffers enabled before the deferred timer fires must share that timer.
+A job that visits thousands of files in one go would otherwise leave a
+pending timer for each, and every further `run-at-time' walks them all."
+  (let ((buffers (cl-loop repeat 50
+                          collect (generate-new-buffer " *aw-many*")))
+        (activity-watch--pending-buffers nil)
+        (activity-watch--pending-timer nil)
+        (timer-list nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'activity-watch--start-timer) #'ignore))
+          (dolist (buffer buffers)
+            (with-current-buffer buffer
+              (setq-local activity-watch-mode t)
+              (activity-watch-turn-on t)))
+          (should (= 1 (length timer-list)))
+          (kill-buffer (car buffers))
+          (timer-event-handler (car timer-list))
+          (should-not timer-list)
+          (should-not activity-watch--pending-timer)
+          (should-not activity-watch--pending-buffers)
+          (dolist (buffer (cdr buffers))
+            (with-current-buffer buffer
+              (should (memq #'activity-watch--start-timer pre-command-hook))))
+          (with-current-buffer (cadr buffers)
+            (activity-watch-turn-on t))
+          (should (= 1 (length timer-list))))
+      (dolist (buffer buffers)
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
+(ert-deftest activity-watch-deferred-enable-keeps-buffers-after-an-error ()
+  "An error while finishing one buffer must leave the others waiting."
+  (let ((buffers (cl-loop repeat 3
+                          collect (generate-new-buffer " *aw-error*")))
+        (activity-watch--pending-buffers nil)
+        (activity-watch--pending-timer nil)
+        (timer-list nil)
+        finished)
+    (unwind-protect
+        (cl-letf (((symbol-function 'activity-watch--start-timer) #'ignore))
+          (dolist (buffer buffers)
+            (with-current-buffer buffer
+              (setq-local activity-watch-mode t)
+              (activity-watch-turn-on t)))
+          (cl-letf (((symbol-function 'activity-watch--turn-on-buffer)
+                     (lambda (buffer)
+                       (push buffer finished)
+                       (when (= 2 (length finished))
+                         (error "Initialization failed")))))
+            ;; `timer-event-handler' reports the error and does not signal it.
+            (timer-event-handler (car timer-list)))
+          (should (= 2 (length finished)))
+          (should (equal activity-watch--pending-buffers
+                         (cl-set-difference buffers finished)))
+          (should (= 1 (length timer-list)))
+          (let ((waiting (car activity-watch--pending-buffers)))
+            (timer-event-handler (car timer-list))
+            (with-current-buffer waiting
+              (should (memq #'activity-watch--start-timer pre-command-hook)))))
+      (dolist (buffer buffers)
+        (kill-buffer buffer)))))
+
 (ert-deftest activity-watch-first-change-inside-call-process ()
   "A first change made by `call-process' must not sample synchronously.
 The sample runs Git, and Emacs refuses nested `call-process' calls."
